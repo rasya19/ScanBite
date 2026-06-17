@@ -3,7 +3,7 @@ import React, { useState, useEffect, useRef, useCallback } from 'react';
 import { 
   ArrowLeft, 
   Upload, 
-  Database, 
+  Database, supabase.from
   ChefHat, 
   CheckCircle, 
   Plus, 
@@ -1821,16 +1821,35 @@ export default function Admin({ onNavigate }: AdminProps) {
 
     if (supabase) {
       try {
-        const { error } = await supabase
+        // OPTIMISTIC UPDATE: Langsung hapus dari state UI tanpa menunggu database
+        // (Asumsi nama setter state kamu adalah setJukeboxQueue)
+        setJukeboxQueue(prev => prev.filter(t => t.id !== trackId));
+
+        const { data, error } = await supabase
           .from('sb_song_requests')
           .delete()
-          .eq('id', trackId);
+          .eq('id', trackId)
+          .select(); // Tambahkan .select() untuk mengembalikan data yang berhasil dihapus
 
         if (error) throw error;
+
+        // Cek jika tidak ada baris yang terhapus (indikasi kuat masalah RLS)
+        if (data && data.length === 0) {
+            console.error("⚠️ Data tidak terhapus! Cek pengaturan Policy RLS (Delete) di tabel sb_song_requests Supabase.");
+            // Kembalikan fetch agar sinkron dengan database (opsional)
+            fetchJukeboxQueue(); 
+            return;
+        }
+
         triggerNotification('🗑️ Lagu diselesaikan & dikeluarkan dari playlist!');
-        fetchJukeboxQueue();
+        
+        // fetchJukeboxQueue(); // Kamu bisa nonaktifkan ini jika Optimistic Update sudah cukup, 
+                                // ini juga membantu mengurangi beban request/spam di console.
+
       } catch (err: any) {
         alert(`Gagal hapus track jukebox: ${err.message}`);
+        // Jika gagal, ambil data ulang untuk mengembalikan UI ke kondisi semula
+        fetchJukeboxQueue(); 
       }
     } else {
       setJukeboxQueue(prev => prev.filter(t => t.id !== trackId));
@@ -1841,7 +1860,7 @@ export default function Admin({ onNavigate }: AdminProps) {
       }
       triggerNotification('✓ Simulasi: Lagu dihapus dari antrean.');
     }
-  };
+};
 
   // Penanganan image upload drag and drop
   const handleDragOver = (e: React.DragEvent) => {
