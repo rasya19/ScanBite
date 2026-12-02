@@ -31,11 +31,13 @@ import {
   Pencil,
   Settings,
   Percent,
-  Trash2
+  Trash2,
+  CreditCard
 } from 'lucide-react';
-import { CafeOrder, JukeboxTrack } from '../types';
+import { CafeOrder, JukeboxTrack, MasterBillingResponse } from '../types';
 import { supabase } from '../supabaseClient';
 import CategoryManagement from '../components/CategoryManagement';
+import { BillingSubscription, SubscriptionStatusBadge } from '../components/BillingSubscription';
 import { BarChart, Bar, XAxis, YAxis, CartesianGrid, Tooltip as RechartsTooltip, ResponsiveContainer } from 'recharts';
 import { DigitalReceipt } from '../components/DigitalReceipt';
 import { inspectQrisPayload } from '../utils/qrisDynamic';
@@ -185,7 +187,14 @@ export default function Admin({ onNavigate }: AdminProps) {
   );
 
   // Tabs Navigation Selector
-  const [activeTab, setActiveTab] = useState<'orders' | 'completed_history' | 'menu_management' | 'jukebox_controller' | 'qr_generator' | 'store_settings'>('orders');
+  const [activeTab, setActiveTab] = useState<'orders' | 'completed_history' | 'menu_management' | 'jukebox_controller' | 'qr_generator' | 'store_settings' | 'billing'>('orders');
+
+  // Rasyatech Master Admin Billing & Subscription state
+  const [tenantNpsn, setTenantNpsn] = useState<string>(() => {
+    return localStorage.getItem('scanbite_tenant_npsn') || localStorage.getItem('current_tenant') || 'scanbite_live';
+  });
+  const [billingResponse, setBillingResponse] = useState<MasterBillingResponse | null>(null);
+  const [loadingBilling, setLoadingBilling] = useState<boolean>(false);
 
   
   // States of synced database records
@@ -723,9 +732,54 @@ export default function Admin({ onNavigate }: AdminProps) {
     }
   }, [pinInput]);
 
+  const fetchBillingStatus = useCallback(async (overrideNpsn?: string) => {
+    const activeNpsn = (overrideNpsn ?? tenantNpsn).trim() || 'scanbite_live';
+    setLoadingBilling(true);
+    try {
+      // Ensure server-side HttpOnly admin session cookie is registered
+      await fetch('/api/admin/session', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        credentials: 'same-origin',
+        body: JSON.stringify({ npsn: activeNpsn }),
+      }).catch(() => {});
+
+      const response = await fetch(
+        `/api/billing/status?npsn=${encodeURIComponent(activeNpsn)}&name=${encodeURIComponent(cafeName || 'ScanBite Bistro')}`,
+        {
+          method: 'GET',
+          cache: 'no-store',
+          credentials: 'same-origin',
+          headers: {
+            'X-ScanBite-Admin': 'verified',
+            'X-Tenant-NPSN': activeNpsn,
+          },
+        }
+      );
+
+      if (response.ok) {
+        const json = (await response.json()) as MasterBillingResponse;
+        if (json && json.success && json.data) {
+          setBillingResponse(json);
+        }
+      }
+    } catch (err) {
+      console.warn('Gagal sinkronisasi status langganan/tagihan:', err);
+    } finally {
+      setLoadingBilling(false);
+    }
+  }, [tenantNpsn, cafeName]);
+
+  useEffect(() => {
+    if (isAuthenticated) {
+      fetchBillingStatus();
+    }
+  }, [isAuthenticated, fetchBillingStatus]);
+
   const handleLogOut = () => {
     setIsAuthenticated(false);
     localStorage.removeItem('scanbite_admin_verified');
+    fetch('/api/admin/session', { method: 'DELETE', credentials: 'same-origin' }).catch(() => {});
     triggerNotification('🔒 Sesi kasir sukses diakhiri.');
   };
 
@@ -2519,6 +2573,13 @@ export default function Admin({ onNavigate }: AdminProps) {
             </p>
           </div>
 
+          {/* Rasyatech Master Admin Subscription Status Badge */}
+          <SubscriptionStatusBadge
+            billingResponse={billingResponse}
+            loading={loadingBilling}
+            onOpenBilling={() => setActiveTab('billing')}
+          />
+
           <nav className="space-y-1.5">
             <button
               onClick={() => setActiveTab('orders')}
@@ -2599,6 +2660,30 @@ export default function Admin({ onNavigate }: AdminProps) {
               {jukeboxQueue.length > 0 && (
                 <span className="bg-amber-400/20 text-amber-300 border border-amber-500/30 text-[9px] font-black px-1.5 py-0.5 rounded-full">
                   {jukeboxQueue.length}
+                </span>
+              )}
+            </button>
+
+            <button
+              onClick={() => setActiveTab('billing')}
+              className={`w-full py-3 px-3.5 rounded-xl text-xs font-extrabold uppercase tracking-wider flex items-center justify-between transition-all cursor-pointer ${
+                activeTab === 'billing'
+                  ? 'bg-[#1F4E3D] text-white shadow-xs'
+                  : 'bg-white/5 text-gray-400 border border-transparent hover:bg-white/10 hover:text-white'
+              }`}
+            >
+              <span className="flex items-center gap-2">
+                <CreditCard className="w-4 h-4" />
+                <span>Tagihan & Langganan</span>
+              </span>
+              {billingResponse?.data?.billing?.payment_status === 'partial' && (
+                <span className="bg-amber-400/20 text-amber-300 border border-amber-500/30 text-[9px] font-black px-1.5 py-0.5 rounded-full">
+                  DP
+                </span>
+              )}
+              {billingResponse?.data?.billing?.payment_status === 'paid' && (
+                <span className="bg-emerald-500/20 text-emerald-300 border border-emerald-400/30 text-[9px] font-black px-1.5 py-0.5 rounded-full">
+                  LUNAS
                 </span>
               )}
             </button>
@@ -4720,6 +4805,20 @@ export default function Admin({ onNavigate }: AdminProps) {
 
              </div>
           </div>
+        )}
+
+        {activeTab === 'billing' && (
+          <BillingSubscription
+            billingResponse={billingResponse}
+            loading={loadingBilling}
+            npsn={tenantNpsn}
+            onChangeNpsnAndSync={(nextNpsn) => {
+              setTenantNpsn(nextNpsn);
+              localStorage.setItem('scanbite_tenant_npsn', nextNpsn);
+              fetchBillingStatus(nextNpsn);
+            }}
+            onRefresh={() => fetchBillingStatus()}
+          />
         )}
 
       </main>

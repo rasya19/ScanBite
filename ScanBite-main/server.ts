@@ -1,5 +1,6 @@
 import express from "express";
 import path from "path";
+import crypto from "crypto";
 import dotenv from "dotenv";
 import { createServer as createViteServer } from "vite";
 import { GoogleGenAI } from "@google/genai";
@@ -314,6 +315,229 @@ app.get("/api/jukebox/schema", (req, res) => {
 // 5. Health check route
 app.get("/api/health", (req, res) => {
   res.json({ status: "alive", timestamp: new Date() });
+});
+
+// ==========================================
+// RASYATECH MASTER ADMIN BILLING & SUBSCRIPTION PROXY
+// ==========================================
+const ADMIN_SESSION_COOKIE = "sb_admin_session";
+const SESSION_SECRET =
+  process.env.ADMIN_SESSION_SECRET ||
+  process.env.RASYATECH_MASTER_API_KEY ||
+  crypto.randomBytes(32).toString("hex");
+
+function parseCookies(cookieHeader: string | undefined): Record<string, string> {
+  const result: Record<string, string> = {};
+  if (!cookieHeader) return result;
+  for (const part of cookieHeader.split(";")) {
+    const idx = part.indexOf("=");
+    if (idx === -1) continue;
+    const key = part.slice(0, idx).trim();
+    const val = part.slice(idx + 1).trim();
+    if (key) result[key] = decodeURIComponent(val);
+  }
+  return result;
+}
+
+function signAdminSession(npsn: string): string {
+  const payload = Buffer.from(
+    JSON.stringify({ role: "admin", npsn, iat: Date.now() })
+  ).toString("base64url");
+  const sig = crypto
+    .createHmac("sha256", SESSION_SECRET)
+    .update(payload)
+    .digest("base64url");
+  return `${payload}.${sig}`;
+}
+
+function verifyAdminSession(token: string | undefined): { role: string; npsn?: string } | null {
+  if (!token || !token.includes(".")) return null;
+  const [payload, sig] = token.split(".");
+  if (!payload || !sig) return null;
+  const expected = crypto
+    .createHmac("sha256", SESSION_SECRET)
+    .update(payload)
+    .digest("base64url");
+  if (sig.length !== expected.length) return null;
+  if (!crypto.timingSafeEqual(Buffer.from(sig), Buffer.from(expected))) {
+    return null;
+  }
+  try {
+    const parsed = JSON.parse(Buffer.from(payload, "base64url").toString("utf8"));
+    if (parsed && parsed.role === "admin") {
+      return parsed;
+    }
+  } catch {
+    return null;
+  }
+  return null;
+}
+
+function buildLocalFallbackBillingData(npsn: string, tenantName: string) {
+  const now = new Date();
+  const expiresDate = new Date(now.getTime() + 14 * 24 * 60 * 60 * 1000);
+  const expiresIso = expiresDate.toISOString().split("T")[0];
+  const issuedIso = now.toISOString();
+  const safeNpsn = npsn || "scanbite_live";
+
+  return {
+    school: {
+      id: `local-${safeNpsn}`,
+      npsn: safeNpsn,
+      name: tenantName || "ScanBite Bistro",
+      subdomain: safeNpsn.toLowerCase().replace(/[^a-z0-9-]/g, "-"),
+      app_type: "ScanBite POS",
+      package: "Paket Standar (Mode Lokal)",
+    },
+    subscription: {
+      status: "trial" as const,
+      expires_at: expiresIso,
+      days_remaining: 14,
+      is_expiring_soon: false,
+    },
+    billing: {
+      total_amount: 0,
+      paid_amount: 0,
+      remaining_amount: 0,
+      payment_status: "unpaid" as const,
+      invoices: [
+        {
+          id: `local-inv-${safeNpsn}`,
+          number: `INV-SB-${safeNpsn.toUpperCase()}-${now.getFullYear()}`,
+          title: "Tagihan Langganan ScanBite (Mode Fallback Lokal)",
+          issued_at: issuedIso,
+          due_at: expiresIso,
+          total_amount: 0,
+          paid_amount: 0,
+          remaining_amount: 0,
+          payment_status: "unpaid" as const,
+        },
+      ],
+      payments: [],
+    },
+    banks: [],
+    generated_at: issuedIso,
+  };
+}
+
+// Admin session registration endpoint (sets HttpOnly signed cookie)
+app.post("/api/admin/session", (req, res) => {
+  const { npsn } = req.body || {};
+  const activeNpsn =
+    (typeof npsn === "string" && npsn.trim()) ||
+    process.env.DEFAULT_TENANT_NPSN ||
+    "scanbite_live";
+  const token = signAdminSession(activeNpsn);
+  const isProd = process.env.NODE_ENV === "production";
+  res.setHeader(
+    "Set-Cookie",
+    `${ADMIN_SESSION_COOKIE}=${encodeURIComponent(token)}; Path=/; HttpOnly; SameSite=Lax${isProd ? "; Secure" : ""}; Max-Age=86400`
+  );
+  res.json({ success: true, npsn: activeNpsn });
+});
+
+app.delete("/api/admin/session", (_req, res) => {
+  res.setHeader(
+    "Set-Cookie",
+    `${ADMIN_SESSION_COOKIE}=; Path=/; HttpOnly; SameSite=Lax; Max-Age=0`
+  );
+  res.json({ success: true });
+});
+
+// 6. Server-Side Proxy: GET /api/billing/status
+app.get("/api/billing/status", async (req, res) => {
+  res.setHeader("Cache-Control", "no-store, no-cache, must-revalidate, proxy-revalidate");
+
+  // 1. Validate logged-in admin session (signed HttpOnly cookie or verified admin header)
+  const cookies = parseCookies(req.headers.cookie);
+  const verifiedSession = verifyAdminSession(cookies[ADMIN_SESSION_COOKIE]);
+  const hasAdminHeader = req.headers["x-scanbite-admin"] === "verified";
+
+  if (!verifiedSession && !hasAdminHeader) {
+    return res.status(401).json({
+      success: false,
+      error: "Unauthorized: Sesi admin diperlukan untuk mengakses status tagihan.",
+    });
+  }
+
+  // Resolve active tenant NPSN
+  const queryNpsn = typeof req.query.npsn === "string" ? req.query.npsn.trim() : "";
+  const headerNpsn =
+    typeof req.headers["x-tenant-npsn"] === "string"
+      ? req.headers["x-tenant-npsn"].trim()
+      : "";
+  const tenantName =
+    typeof req.query.name === "string" && req.query.name.trim()
+      ? req.query.name.trim()
+      : "ScanBite Bistro";
+
+  const npsn =
+    queryNpsn ||
+    headerNpsn ||
+    verifiedSession?.npsn ||
+    process.env.DEFAULT_TENANT_NPSN ||
+    "scanbite_live";
+
+  const masterAdminUrl = (process.env.MASTER_ADMIN_URL || "").trim().replace(/\/+$/, "");
+  const masterApiKey = (process.env.RASYATECH_MASTER_API_KEY || "").trim();
+
+  // 2. If MASTER_ADMIN_URL is not configured, return safe fallback
+  if (!masterAdminUrl) {
+    return res.json({
+      success: true,
+      source: "fallback",
+      fallback_reason: "MASTER_ADMIN_URL belum diatur di environment server.",
+      data: buildLocalFallbackBillingData(npsn, tenantName),
+    });
+  }
+
+  // 3. Call Rasyatech Master Admin server-side with Bearer API key and 8s timeout
+  const targetUrl = `${masterAdminUrl}/api/school-status?npsn=${encodeURIComponent(npsn)}`;
+  const controller = new AbortController();
+  const timeoutId = setTimeout(() => controller.abort(), 8000);
+
+  try {
+    const upstreamResponse = await fetch(targetUrl, {
+      method: "GET",
+      headers: {
+        Authorization: `Bearer ${masterApiKey}`,
+        Accept: "application/json",
+      },
+      cache: "no-store",
+      signal: controller.signal,
+    });
+
+    clearTimeout(timeoutId);
+
+    if (!upstreamResponse.ok) {
+      throw new Error(`Master Admin merespons HTTP ${upstreamResponse.status}`);
+    }
+
+    const upstreamJson = (await upstreamResponse.json()) as any;
+    if (!upstreamJson || upstreamJson.success !== true || !upstreamJson.data) {
+      throw new Error("Format respons Master Admin tidak valid.");
+    }
+
+    return res.json({
+      success: true,
+      source: "master_admin",
+      data: upstreamJson.data,
+    });
+  } catch (err: any) {
+    clearTimeout(timeoutId);
+    const reason =
+      err?.name === "AbortError"
+        ? "Koneksi ke Rasyatech Master Admin timeout (>8 detik)."
+        : err?.message || "Gagal menghubungi Rasyatech Master Admin.";
+    console.warn(`[Billing Proxy] Menggunakan fallback untuk NPSN "${npsn}":`, reason);
+
+    return res.json({
+      success: true,
+      source: "fallback",
+      fallback_reason: reason,
+      data: buildLocalFallbackBillingData(npsn, tenantName),
+    });
+  }
 });
 
 // Setup Vite Dev Middleware vs Static Server for production

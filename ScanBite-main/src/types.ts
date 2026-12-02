@@ -74,3 +74,73 @@ export interface UserBill {
   cashAmount?: number;
   changeAmount?: number;
 }
+
+export interface MasterSchoolInfo {
+  id: string;
+  npsn: string;
+  name: string;
+  subdomain: string;
+  app_type: string;
+  package: string;
+}
+
+export interface MasterSubscriptionInfo {
+  status: 'trial' | 'active' | 'expired';
+  expires_at: string;
+  days_remaining: number;
+  is_expiring_soon: boolean;
+}
+
+export interface MasterInvoice {
+  id: string;
+  number: string;
+  title: string;
+  issued_at: string;
+  due_at: string;
+  total_amount: number;
+  paid_amount: number;
+  remaining_amount: number;
+  payment_status: 'unpaid' | 'partial' | 'paid';
+}
+
+export interface MasterPayment {
+  id: string;
+  date: string;
+  title: string;
+  amount: number;
+  status: 'DP' | 'LUNAS' | string;
+  method: string;
+  reference: string;
+}
+
+export interface MasterBankAccount {
+  bank_name: string;
+  account_number: string;
+  account_holder: string;
+  branch?: string;
+  type?: string;
+}
+
+export interface MasterBillingInfo {
+  total_amount: number;
+  paid_amount: number;
+  remaining_amount: number;
+  payment_status: 'unpaid' | 'partial' | 'paid';
+  invoices: MasterInvoice[];
+  payments: MasterPayment[];
+}
+
+export interface MasterBillingData {
+  school: MasterSchoolInfo;
+  subscription: MasterSubscriptionInfo;
+  billing: MasterBillingInfo;
+  banks: MasterBankAccount[];
+  generated_at: string;
+}
+
+export interface MasterBillingResponse {
+  success: boolean;
+  source: 'master_admin' | 'fallback';
+  fallback_reason?: string;
+  data: MasterBillingData;
+}
