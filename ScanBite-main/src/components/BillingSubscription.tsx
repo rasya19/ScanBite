@@ -76,11 +76,14 @@ export const SubscriptionStatusBadge: React.FC<SubscriptionStatusBadgeProps> = (
     dotClass = 'bg-emerald-400';
     label = 'AKTIF';
     subline = `s.d. ${formatDateId(sub.expires_at)}`;
-  } else if (status === 'expired') {
+  } else if (status === 'expired' || status === 'suspended') {
     badgeClass = 'bg-red-500/25 text-red-200 border-red-400/50';
     dotClass = 'bg-red-400 animate-pulse';
-    label = 'KEDALUWARSA';
-    subline = `Berakhir ${formatDateId(sub.expires_at)}`;
+    label = status === 'suspended' ? 'DITANGGUHKAN' : 'KEDALUWARSA';
+    subline =
+      status === 'suspended'
+        ? 'Akses sementara dibatasi'
+        : `Berakhir ${formatDateId(sub.expires_at)}`;
   }
 
   const paymentLabel =
@@ -130,6 +133,8 @@ interface BillingSubscriptionProps {
   npsn: string;
   onChangeNpsnAndSync: (nextNpsn: string) => void;
   onRefresh: () => void;
+  onPullBackup?: () => Promise<void> | void;
+  onTestConnection?: () => Promise<{ connected: boolean; message: string } | null>;
 }
 
 export const BillingSubscription: React.FC<BillingSubscriptionProps> = ({
@@ -138,9 +143,13 @@ export const BillingSubscription: React.FC<BillingSubscriptionProps> = ({
   npsn,
   onChangeNpsnAndSync,
   onRefresh,
+  onPullBackup,
+  onTestConnection,
 }) => {
   const [npsnInput, setNpsnInput] = useState(npsn);
   const [copiedAccount, setCopiedAccount] = useState<string | null>(null);
+  const [testingConn, setTestingConn] = useState(false);
+  const [connResult, setConnResult] = useState<{ connected: boolean; message: string } | null>(null);
 
   const data = billingResponse?.data;
   const school = data?.school;
@@ -529,9 +538,12 @@ export const BillingSubscription: React.FC<BillingSubscriptionProps> = ({
           label: `AKTIF • s.d. ${formatDateId(subscription.expires_at)}`,
           cls: 'bg-emerald-100 text-emerald-800 border-emerald-200',
         }
-      : subscription?.status === 'expired'
+      : subscription?.status === 'expired' || subscription?.status === 'suspended'
         ? {
-            label: `KEDALUWARSA • ${formatDateId(subscription.expires_at)}`,
+            label:
+              subscription.status === 'suspended'
+                ? 'DITANGGUHKAN'
+                : `KEDALUWARSA • ${formatDateId(subscription.expires_at)}`,
             cls: 'bg-red-100 text-red-700 border-red-200',
           }
         : {
@@ -572,6 +584,36 @@ export const BillingSubscription: React.FC<BillingSubscriptionProps> = ({
           </div>
 
           <div className="flex flex-wrap items-center gap-2">
+            {onTestConnection && (
+              <button
+                type="button"
+                onClick={async () => {
+                  setTestingConn(true);
+                  try {
+                    const res = await onTestConnection();
+                    if (res) setConnResult(res);
+                  } finally {
+                    setTestingConn(false);
+                  }
+                }}
+                disabled={testingConn}
+                className="px-3.5 py-2.5 rounded-xl border border-[#DCE3DC] bg-white hover:bg-[#F3F5F0] text-[#152822] text-xs font-black uppercase tracking-wider flex items-center gap-1.5 transition-all cursor-pointer disabled:opacity-60"
+              >
+                <ShieldCheck className={`w-3.5 h-3.5 text-[#1F4E3D] ${testingConn ? 'animate-pulse' : ''}`} />
+                <span>{testingConn ? 'Menguji...' : 'Uji Koneksi'}</span>
+              </button>
+            )}
+            {onPullBackup && (
+              <button
+                type="button"
+                onClick={() => onPullBackup()}
+                disabled={loading}
+                className="px-3.5 py-2.5 rounded-xl border border-[#DCE3DC] bg-[#F3F5F0] hover:bg-[#EBF1EC] text-[#1F4E3D] text-xs font-black uppercase tracking-wider flex items-center gap-1.5 transition-all cursor-pointer disabled:opacity-60"
+              >
+                <RefreshCw className={`w-3.5 h-3.5 ${loading ? 'animate-spin' : ''}`} />
+                <span>Tarik Cadangan</span>
+              </button>
+            )}
             <button
               type="button"
               onClick={onRefresh}
@@ -592,6 +634,25 @@ export const BillingSubscription: React.FC<BillingSubscriptionProps> = ({
             </button>
           </div>
         </div>
+
+        {connResult && (
+          <div
+            className={`rounded-2xl p-3 text-xs font-semibold flex items-center justify-between gap-2 border ${
+              connResult.connected
+                ? 'bg-emerald-50 border-emerald-200 text-emerald-900'
+                : 'bg-amber-50 border-amber-200 text-amber-900'
+            }`}
+          >
+            <span>{connResult.connected ? '✓ ' : '⚠️ '}{connResult.message}</span>
+            <button
+              type="button"
+              onClick={() => setConnResult(null)}
+              className="text-[10px] font-black uppercase underline cursor-pointer"
+            >
+              Tutup
+            </button>
+          </div>
+        )}
 
         {/* NPSN / Tenant Code Sync Form */}
         <form

@@ -4,13 +4,26 @@ import crypto from "crypto";
 import dotenv from "dotenv";
 import { createServer as createViteServer } from "vite";
 import { GoogleGenAI } from "@google/genai";
+import {
+  fetchMasterAdminStatus,
+  handleMasterAdminWebhook,
+  pushTenantRegistrationToMaster,
+  testMasterAdminConnection,
+  verifyWebhookAuth,
+} from "./src/server/masterAdminSync";
 
 dotenv.config();
 
 const app = express();
 const PORT = Number(process.env.PORT) || 3000;
 
-app.use(express.json());
+app.use(
+  express.json({
+    verify: (req: any, _res, buf) => {
+      req.rawBody = buf.toString("utf8");
+    },
+  })
+);
 
 // Initialize Gemini SDK securely using backend environment variable
 // Always checks for API key presence to handle startup gracefully
@@ -373,51 +386,35 @@ function verifyAdminSession(token: string | undefined): { role: string; npsn?: s
   return null;
 }
 
-function buildLocalFallbackBillingData(npsn: string, tenantName: string) {
-  const now = new Date();
-  const expiresDate = new Date(now.getTime() + 14 * 24 * 60 * 60 * 1000);
-  const expiresIso = expiresDate.toISOString().split("T")[0];
-  const issuedIso = now.toISOString();
-  const safeNpsn = npsn || "scanbite_live";
+function resolveAuthenticatedAdminNpsn(req: express.Request): {
+  authorized: boolean;
+  npsn: string;
+} {
+  const cookies = parseCookies(req.headers.cookie);
+  const verifiedSession = verifyAdminSession(cookies[ADMIN_SESSION_COOKIE]);
+  const hasAdminHeader = req.headers["x-scanbite-admin"] === "verified";
 
-  return {
-    school: {
-      id: `local-${safeNpsn}`,
-      npsn: safeNpsn,
-      name: tenantName || "ScanBite Bistro",
-      subdomain: safeNpsn.toLowerCase().replace(/[^a-z0-9-]/g, "-"),
-      app_type: "ScanBite POS",
-      package: "Paket Standar (Mode Lokal)",
-    },
-    subscription: {
-      status: "trial" as const,
-      expires_at: expiresIso,
-      days_remaining: 14,
-      is_expiring_soon: false,
-    },
-    billing: {
-      total_amount: 0,
-      paid_amount: 0,
-      remaining_amount: 0,
-      payment_status: "unpaid" as const,
-      invoices: [
-        {
-          id: `local-inv-${safeNpsn}`,
-          number: `INV-SB-${safeNpsn.toUpperCase()}-${now.getFullYear()}`,
-          title: "Tagihan Langganan ScanBite (Mode Fallback Lokal)",
-          issued_at: issuedIso,
-          due_at: expiresIso,
-          total_amount: 0,
-          paid_amount: 0,
-          remaining_amount: 0,
-          payment_status: "unpaid" as const,
-        },
-      ],
-      payments: [],
-    },
-    banks: [],
-    generated_at: issuedIso,
-  };
+  if (!verifiedSession && !hasAdminHeader) {
+    return { authorized: false, npsn: "" };
+  }
+
+  const queryNpsn = typeof req.query.npsn === "string" ? req.query.npsn.trim() : "";
+  const bodyNpsn =
+    req.body && typeof req.body.npsn === "string" ? req.body.npsn.trim() : "";
+  const headerNpsn =
+    typeof req.headers["x-tenant-npsn"] === "string"
+      ? req.headers["x-tenant-npsn"].trim()
+      : "";
+
+  const npsn =
+    queryNpsn ||
+    bodyNpsn ||
+    headerNpsn ||
+    verifiedSession?.npsn ||
+    process.env.DEFAULT_TENANT_NPSN ||
+    "scanbite_live";
+
+  return { authorized: true, npsn };
 }
 
 // Admin session registration endpoint (sets HttpOnly signed cookie)
@@ -447,98 +444,148 @@ app.delete("/api/admin/session", (_req, res) => {
 // 6. Server-Side Proxy: GET /api/billing/status
 app.get("/api/billing/status", async (req, res) => {
   res.setHeader("Cache-Control", "no-store, no-cache, must-revalidate, proxy-revalidate");
-
-  // 1. Validate logged-in admin session (signed HttpOnly cookie or verified admin header)
-  const cookies = parseCookies(req.headers.cookie);
-  const verifiedSession = verifyAdminSession(cookies[ADMIN_SESSION_COOKIE]);
-  const hasAdminHeader = req.headers["x-scanbite-admin"] === "verified";
-
-  if (!verifiedSession && !hasAdminHeader) {
+  const auth = resolveAuthenticatedAdminNpsn(req);
+  if (!auth.authorized) {
     return res.status(401).json({
       success: false,
       error: "Unauthorized: Sesi admin diperlukan untuk mengakses status tagihan.",
     });
   }
 
-  // Resolve active tenant NPSN
-  const queryNpsn = typeof req.query.npsn === "string" ? req.query.npsn.trim() : "";
-  const headerNpsn =
-    typeof req.headers["x-tenant-npsn"] === "string"
-      ? req.headers["x-tenant-npsn"].trim()
-      : "";
   const tenantName =
     typeof req.query.name === "string" && req.query.name.trim()
       ? req.query.name.trim()
       : "ScanBite Bistro";
 
-  const npsn =
-    queryNpsn ||
-    headerNpsn ||
-    verifiedSession?.npsn ||
-    process.env.DEFAULT_TENANT_NPSN ||
-    "scanbite_live";
+  const result = await fetchMasterAdminStatus({
+    npsn: auth.npsn,
+    tenantName,
+    includeBackup: req.query.include_backup === "true",
+  });
+  return res.json(result);
+});
 
-  const masterAdminUrl = (process.env.MASTER_ADMIN_URL || "").trim().replace(/\/+$/, "");
-  const masterApiKey = (process.env.RASYATECH_MASTER_API_KEY || "").trim();
-
-  // 2. If MASTER_ADMIN_URL is not configured, return safe fallback
-  if (!masterAdminUrl) {
-    return res.json({
-      success: true,
-      source: "fallback",
-      fallback_reason: "MASTER_ADMIN_URL belum diatur di environment server.",
-      data: buildLocalFallbackBillingData(npsn, tenantName),
+// 7. Server-Side Connection Test: POST /api/billing/test-connection
+app.post("/api/billing/test-connection", async (req, res) => {
+  res.setHeader("Cache-Control", "no-store");
+  const auth = resolveAuthenticatedAdminNpsn(req);
+  if (!auth.authorized) {
+    return res.status(401).json({
+      success: false,
+      error: "Unauthorized: Sesi admin diperlukan.",
     });
   }
 
-  // 3. Call Rasyatech Master Admin server-side with Bearer API key and 8s timeout
-  const targetUrl = `${masterAdminUrl}/api/school-status?npsn=${encodeURIComponent(npsn)}`;
-  const controller = new AbortController();
-  const timeoutId = setTimeout(() => controller.abort(), 8000);
+  const result = await testMasterAdminConnection(auth.npsn);
+  return res.json(result);
+});
+
+// 8. Server-Side Backup Pull: POST /api/billing/pull-backup
+app.post("/api/billing/pull-backup", async (req, res) => {
+  res.setHeader("Cache-Control", "no-store");
+  const auth = resolveAuthenticatedAdminNpsn(req);
+  if (!auth.authorized) {
+    return res.status(401).json({
+      success: false,
+      error: "Unauthorized: Sesi admin diperlukan.",
+    });
+  }
+
+  const tenantName =
+    req.body && typeof req.body.name === "string" && req.body.name.trim()
+      ? req.body.name.trim()
+      : "ScanBite Bistro";
+
+  const result = await fetchMasterAdminStatus({
+    npsn: auth.npsn,
+    tenantName,
+    includeBackup: true,
+  });
+  return res.json(result);
+});
+
+// 9. Outbound Trial Registration: POST /api/billing/register-trial
+app.post("/api/billing/register-trial", async (req, res) => {
+  res.setHeader("Cache-Control", "no-store");
+  const auth = resolveAuthenticatedAdminNpsn(req);
+  if (!auth.authorized) {
+    return res.status(401).json({
+      success: false,
+      error: "Unauthorized: Sesi admin diperlukan.",
+    });
+  }
+
+  const { name, subdomain, package_tier, email, phone } = req.body || {};
+  if (!auth.npsn) {
+    return res.status(400).json({
+      success: false,
+      error: "Field 'npsn' wajib diisi.",
+    });
+  }
+
+  const result = await pushTenantRegistrationToMaster({
+    npsn: auth.npsn,
+    name: typeof name === "string" && name.trim() ? name.trim() : "ScanBite Bistro",
+    subdomain: typeof subdomain === "string" ? subdomain.trim() : undefined,
+    package_tier,
+    email: typeof email === "string" ? email.trim() : undefined,
+    phone: typeof phone === "string" ? phone.trim() : undefined,
+  });
+  return res.json(result);
+});
+
+// 10. Inbound Master Admin Webhook (2-Way Sync): POST & GET /api/webhooks/master-admin
+const masterAdminWebhookHandler = async (req: express.Request, res: express.Response) => {
+  res.setHeader("Cache-Control", "no-store");
+  const rawBody = typeof (req as any).rawBody === "string" ? (req as any).rawBody : JSON.stringify(req.body || {});
+  const authCheck = verifyWebhookAuth(req.headers, rawBody);
+
+  if (!authCheck.ok) {
+    return res.status(401).json({
+      success: false,
+      error: authCheck.reason || "Unauthorized webhook request.",
+    });
+  }
+
+  if (req.method === "GET") {
+    return res.json({
+      success: true,
+      event: "ping",
+      status: "connected",
+      app: "ScanBite",
+      timestamp: new Date().toISOString(),
+    });
+  }
+
+  const idempotencyHeader =
+    req.headers["idempotency-key"] ||
+    req.headers["x-idempotency-key"] ||
+    req.headers["x-webhook-id"];
+  const idempotencyKey = Array.isArray(idempotencyHeader)
+    ? idempotencyHeader[0]
+    : typeof idempotencyHeader === "string"
+      ? idempotencyHeader
+      : undefined;
 
   try {
-    const upstreamResponse = await fetch(targetUrl, {
-      method: "GET",
-      headers: {
-        Authorization: `Bearer ${masterApiKey}`,
-        Accept: "application/json",
-      },
-      cache: "no-store",
-      signal: controller.signal,
+    const outcome = await handleMasterAdminWebhook({
+      body: req.body,
+      idempotencyKey,
     });
-
-    clearTimeout(timeoutId);
-
-    if (!upstreamResponse.ok) {
-      throw new Error(`Master Admin merespons HTTP ${upstreamResponse.status}`);
-    }
-
-    const upstreamJson = (await upstreamResponse.json()) as any;
-    if (!upstreamJson || upstreamJson.success !== true || !upstreamJson.data) {
-      throw new Error("Format respons Master Admin tidak valid.");
-    }
-
-    return res.json({
-      success: true,
-      source: "master_admin",
-      data: upstreamJson.data,
-    });
+    return res.status(outcome.statusCode).json(outcome.payload);
   } catch (err: any) {
-    clearTimeout(timeoutId);
-    const reason =
-      err?.name === "AbortError"
-        ? "Koneksi ke Rasyatech Master Admin timeout (>8 detik)."
-        : err?.message || "Gagal menghubungi Rasyatech Master Admin.";
-    console.warn(`[Billing Proxy] Menggunakan fallback untuk NPSN "${npsn}":`, reason);
-
-    return res.json({
-      success: true,
-      source: "fallback",
-      fallback_reason: reason,
-      data: buildLocalFallbackBillingData(npsn, tenantName),
+    console.error("[MasterAdmin Webhook] Unhandled error:", err);
+    return res.status(500).json({
+      success: false,
+      error: "Terjadi kesalahan internal saat memproses webhook Master Admin.",
+      details: err?.message || String(err),
     });
   }
-});
+};
+
+app.all("/api/webhooks/master-admin", masterAdminWebhookHandler);
+app.all("/api/webhook/master-admin", masterAdminWebhookHandler);
+app.all("/api/master-admin/webhook", masterAdminWebhookHandler);
 
 // Setup Vite Dev Middleware vs Static Server for production
 async function configureServer() {

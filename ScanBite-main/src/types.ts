@@ -75,6 +75,9 @@ export interface UserBill {
   changeAmount?: number;
 }
 
+export type MasterPackageTier = 'Basic' | 'Reguler' | 'Pro';
+export type MasterSubscriptionStatus = 'trial' | 'active' | 'expired' | 'suspended';
+
 export interface MasterSchoolInfo {
   id: string;
   npsn: string;
@@ -82,10 +85,11 @@ export interface MasterSchoolInfo {
   subdomain: string;
   app_type: string;
   package: string;
+  package_tier?: MasterPackageTier;
 }
 
 export interface MasterSubscriptionInfo {
-  status: 'trial' | 'active' | 'expired';
+  status: MasterSubscriptionStatus;
   expires_at: string;
   days_remaining: number;
   is_expiring_soon: boolean;

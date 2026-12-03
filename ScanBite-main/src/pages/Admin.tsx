@@ -4818,6 +4818,60 @@ export default function Admin({ onNavigate }: AdminProps) {
               fetchBillingStatus(nextNpsn);
             }}
             onRefresh={() => fetchBillingStatus()}
+            onPullBackup={async () => {
+              setLoadingBilling(true);
+              try {
+                const res = await fetch('/api/billing/pull-backup', {
+                  method: 'POST',
+                  cache: 'no-store',
+                  credentials: 'same-origin',
+                  headers: {
+                    'Content-Type': 'application/json',
+                    'X-ScanBite-Admin': 'verified',
+                    'X-Tenant-NPSN': tenantNpsn,
+                  },
+                  body: JSON.stringify({ npsn: tenantNpsn, name: cafeName || 'ScanBite Bistro' }),
+                });
+                if (res.ok) {
+                  const json = (await res.json()) as MasterBillingResponse;
+                  if (json?.success && json.data) {
+                    setBillingResponse(json);
+                    triggerNotification(
+                      json.source === 'master_admin'
+                        ? '🟢 Data cadangan berhasil ditarik dari Rasyatech Master Admin!'
+                        : '⚠️ Menggunakan data cadangan lokal (Master Admin tidak terjangkau).'
+                    );
+                  }
+                }
+              } finally {
+                setLoadingBilling(false);
+              }
+            }}
+            onTestConnection={async () => {
+              try {
+                const res = await fetch('/api/billing/test-connection', {
+                  method: 'POST',
+                  cache: 'no-store',
+                  credentials: 'same-origin',
+                  headers: {
+                    'Content-Type': 'application/json',
+                    'X-ScanBite-Admin': 'verified',
+                    'X-Tenant-NPSN': tenantNpsn,
+                  },
+                  body: JSON.stringify({ npsn: tenantNpsn }),
+                });
+                if (res.ok) {
+                  const json = await res.json();
+                  return {
+                    connected: Boolean(json.connected),
+                    message: String(json.message || 'Status koneksi diperiksa.'),
+                  };
+                }
+                return { connected: false, message: `HTTP ${res.status}` };
+              } catch (err: any) {
+                return { connected: false, message: err?.message || 'Gagal menguji koneksi.' };
+              }
+            }}
           />
         )}
 
